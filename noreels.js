@@ -2,19 +2,26 @@
 (function () {
   "use strict";
 
-  // ---- Settings: change true/false to suit you ----
-  const BLOCK_REELS_TAB = true;     // the endless Reels feed
-  const HIDE_EXPLORE_GRID = true;   // suggested posts grid (search still works)
-  const HIDE_REELS_IN_FEED = true;  // reels that appear in your home feed
-  const HIDE_SUGGESTED = true;      // posts from accounts you don't follow, and ads
-  const FOLLOWING_FEED = false;     // home = only accounts you follow, newest first
-  const ALLOW_SINGLE_REEL = true;   // a single reel a friend sends you still opens
-  const HIDE_APP_BANNERS = true;    // "Open in app" / "Get the app" prompts
-  const SOUND_ON = true;            // stories and reels from friends play with sound
-  const DM_GESTURES = true;         // press and hold to react, swipe right to reply
-  const DEBUG_DM = true;            // show a small helper box while we get gestures working
-  const SCRIPT_VERSION = "7.0";
+  // ---- Settings: come from the app's Settings screen (window.__NR), with these defaults ----
+  const S = window.__NR || {};
+  function setting(name, fallback) { return S[name] === undefined ? fallback : !!S[name]; }
+  const BLOCK_REELS_TAB = true;                              // the endless Reels feed: always blocked
+  const HIDE_REELS_IN_FEED = true;                           // reels in your home feed: always hidden
+  const HIDE_EXPLORE_GRID = setting("hideExplore", true);    // suggested posts grid (search still works)
+  const HIDE_SUGGESTED = setting("hideSuggested", true);     // posts from accounts you don't follow, and ads
+  const FOLLOWING_FEED = false;                              // home = only accounts you follow (off: breaks stories)
+  const ALLOW_SINGLE_REEL = true;                            // a single reel a friend sends you still opens
+  const HIDE_APP_BANNERS = true;                             // "Open in app" / "Get the app" prompts
+  const SOUND_ON = setting("soundOn", true);                 // stories and reels from friends play with sound
+  const DM_GESTURES = setting("dmGestures", true);           // press and hold to react, swipe right to reply
+  const DEBUG_DM = setting("debug", false);                  // small helper boxes while we test
+  const SCRIPT_VERSION = "8.0";
   // ---------------------------------------------------
+
+  // Tell the app when we block something, for the home screen stats (counted on this phone only)
+  function report(count) {
+    try { window.webkit.messageHandlers.nr.postMessage({ type: "blocked", n: count }); } catch (e) {}
+  }
 
   const HOME = FOLLOWING_FEED ? "/?variant=following" : "/";
   const root = document.documentElement;
@@ -40,6 +47,7 @@
 
     // The main Reels feed itself is never allowed
     if (BLOCK_REELS_TAB && (path === "/reels" || path === "/reels/")) {
+      report(1);
       safeRedirect(HOME);
       return;
     }
@@ -50,6 +58,7 @@
         allowedReel = reel[1];               // first reel you open is fine
       } else if (reel[1] !== allowedReel && Date.now() - lastBack > 1000) {
         lastBack = Date.now();
+        report(1);
         history.back();                      // swiped to another reel: go back
       }
     } else {
@@ -99,6 +108,7 @@
     if (t && t.closest && t.closest("textarea, input")) return;   // still allow typing
     const dy = Math.abs(p.clientY - startY), dx = Math.abs(p.clientX - startX);
     if (dy > 6 && dy > dx) {
+      if (!swiped) report(1);
       swiped = true;
       if (e.cancelable) e.preventDefault();      // stop the page scrolling
       e.stopImmediatePropagation();               // stop Instagram's own swipe code seeing it
@@ -107,15 +117,22 @@
   function onEnd(e) {
     if (blocking && swiped) e.stopImmediatePropagation();
   }
-  window.addEventListener("touchstart", onStart, { passive: true, capture: true });
-  window.addEventListener("pointerdown", onStart, { passive: true, capture: true });
-  window.addEventListener("touchmove", onMove, { passive: false, capture: true });
-  window.addEventListener("pointermove", onMove, { passive: false, capture: true });
-  window.addEventListener("touchend", onEnd, { capture: true });
-  window.addEventListener("pointerup", onEnd, { capture: true });
-  window.addEventListener("wheel", function (e) {
-    if (inReelMode()) { e.preventDefault(); e.stopImmediatePropagation(); }
-  }, { passive: false, capture: true });
+  function onWheel(e) { e.preventDefault(); e.stopImmediatePropagation(); }
+  // These listeners slow scrolling down, so they're only switched on while a reel is open
+  let reelGuardOn = false;
+  function setReelGuard(on) {
+    if (on === reelGuardOn) return;
+    reelGuardOn = on;
+    const add = on ? window.addEventListener : window.removeEventListener;
+    add.call(window, "touchstart", onStart, { passive: true, capture: true });
+    add.call(window, "pointerdown", onStart, { passive: true, capture: true });
+    add.call(window, "touchmove", onMove, { passive: false, capture: true });
+    add.call(window, "pointermove", onMove, { passive: false, capture: true });
+    add.call(window, "touchend", onEnd, { capture: true });
+    add.call(window, "pointerup", onEnd, { capture: true });
+    add.call(window, "wheel", onWheel, { passive: false, capture: true });
+  }
+  setInterval(function () { setReelGuard(inReelMode()); }, 300);
 
   // 2) CSS does most of the hiding, instantly and before anything is drawn
   const rules = [".nr-hide { display: none !important; }"];
@@ -144,13 +161,35 @@
     const text = post.textContent;
     return text.indexOf("Suggested for you") !== -1 || text.indexOf("Sponsored") !== -1;
   }
+  const checked = new WeakMap();   // post -> { key, hide }: each post is only read once
+  const counted = new WeakSet();   // posts already counted in the stats
+  function postKey(post) {
+    const link = post.querySelector('a[href*="/p/"], a[href*="/reel/"]');
+    const hasButtons = post.querySelector('button, div[role="button"]') ? 1 : 0;
+    return (link ? link.getAttribute("href") : "") + "|" + hasButtons;
+  }
   function tidy() {
     addStyle();
-    if (!HIDE_SUGGESTED || location.pathname !== "/") return;
+    if (location.pathname !== "/") return;
     const posts = document.querySelectorAll("article");
+    let newlyBlocked = 0;
     for (let i = 0; i < posts.length; i++) {
-      posts[i].classList.toggle("nr-hide", isSuggested(posts[i]));
+      const post = posts[i];
+      const isReel = HIDE_REELS_IN_FEED && !!post.querySelector('a[href*="/reel/"]');
+      let hide = false;
+      if (HIDE_SUGGESTED) {
+        const key = postKey(post), seen = checked.get(post);
+        if (seen && seen.key === key) {
+          hide = seen.hide;
+        } else {
+          hide = isSuggested(post);
+          checked.set(post, { key: key, hide: hide });
+          post.classList.toggle("nr-hide", hide);
+        }
+      }
+      if (isReel && !counted.has(post)) { counted.add(post); newlyBlocked++; }
     }
+    if (newlyBlocked) report(newlyBlocked);
   }
   let pending = false;
   function scheduleTidy() {
@@ -293,10 +332,12 @@
   window.addEventListener("touchend", function () { clearHold(); resetRow(); dmTarget = null; }, { capture: true });
   window.addEventListener("touchcancel", function () { clearHold(); resetRow(); dmTarget = null; }, { capture: true });
 
-  if (DEBUG_DM) setTimeout(function () { showDebug(["No-Reels script " + SCRIPT_VERSION + " loaded"]); }, 1500);
+  if (DEBUG_DM) setTimeout(function () { showDebug(["Instagram script " + SCRIPT_VERSION + " loaded"]); }, 1500);
 
   addStyle();
   checkUrl();
   setInterval(checkUrl, 500);
-  new MutationObserver(scheduleTidy).observe(root, { childList: true, subtree: true });
+  new MutationObserver(function () {
+    if (location.pathname === "/" || !document.getElementById("no-reels-style")) scheduleTidy();
+  }).observe(root, { childList: true, subtree: true });
 })();
